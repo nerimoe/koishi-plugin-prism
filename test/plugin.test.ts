@@ -102,6 +102,7 @@ describe("forwarding commands to the platform", () => {
     expect([...registered.keys()]).toEqual([
       "bind <code:string>", "prism.bind <code:string>", "login [target:user]", "入场 [target:user]",
       "mahjong <tableId> [target:user]", "上桌 [tableId] [target:user]", "下桌 [tableId] [target:user]", "麻将列表",
+      "库存 [shop:text]", "补货 [input:text]",
       "logout [target:user]", "billing [target:user]", "wallet [target:user]", "items [target:user]",
       "list [name:text]", "show [deviceId]", "history [target:user]", "lock",
       "on <deviceRef>", "off <deviceRef>", "keep <deviceRef>", "coin <deviceRef> [count]", "scan <deviceRef>",

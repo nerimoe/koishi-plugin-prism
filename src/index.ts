@@ -129,6 +129,9 @@ const COMMANDS: Array<[declaration: string, description: string]> = [
   ["上桌 [tableId] [target:user]", "加入指定麻将桌"],
   ["下桌 [tableId] [target:user]", "离开当前所在麻将桌"],
   ["麻将列表", "查看麻将机状态与别名"],
+  ["库存 [shop:text]", "查看小卖铺库存，可指定一台小卖铺"],
+  // Names may hold spaces, so the platform reads the whole line.
+  ["补货 [input:text]", "给小卖铺商品补货（店员）：补货 [小卖铺] 商品 数量"],
   ["logout [target:user]", "结算玩家计费场次"],
   ["billing [target:user]", "预览玩家结账费用"],
   ["wallet [target:user]", "查看玩家钱包"],
