@@ -51,8 +51,13 @@ function fakePlatform(options: { commands?: (frame: any) => Say[] | null; reques
       frames.push(frame);
       if (frame.type === "command") {
         const says = options.commands?.(frame);
-        if (says) queueMicrotask(() => says.forEach((said, index) =>
-          push({ type: "say", replyTo: frame.id, ...said, ...(index === says.length - 1 ? { done: true } : {}) })));
+        if (says) {
+          queueMicrotask(() => {
+            if (!says.length) push({ type: "command.done", replyTo: frame.id });
+            else says.forEach((said, index) =>
+              push({ type: "say", replyTo: frame.id, ...said, ...(index === says.length - 1 ? { done: true } : {}) }));
+          });
+        }
       } else if (frame.type === "request") {
         const reply = options.requests?.(frame);
         if (reply) queueMicrotask(() => push({ type: "response", id: frame.id, ...reply }));
@@ -230,6 +235,20 @@ describe("forwarding commands to the platform", () => {
     const { platform, run } = await connectedBot({ commands: () => [said("ok")] });
     expect(await run("bind <code:string>", { session: { platform: "", userId: "1" } }, "ABCD2345")).toBe("无法获取发送人的平台身份");
     expect(platform.commands()).toEqual([]);
+  });
+
+  it("forwards session.timestamp as sentAt and stays silent on command.done without quoting", async () => {
+    const { platform, run } = await connectedBot({ commands: () => [] });
+    const reply = await run("wallet [target:user]", {
+      session: { userId: "1", channelId: "42", messageId: "m-99", timestamp: 1733320000000 },
+    });
+    expect(reply).toBe("");
+    expect(platform.commands()[0]).toMatchObject({
+      type: "command",
+      name: "wallet",
+      channel: "onebot:42",
+      sentAt: 1733320000000,
+    });
   });
 });
 
