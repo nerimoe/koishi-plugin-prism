@@ -102,6 +102,7 @@ export type KoishiActionContext = {
     userId: string;
     channelId?: string;
     messageId?: string;
+    timestamp?: number;
     senderName?: string;
     username?: string;
     bot?: {
@@ -154,8 +155,10 @@ const COMMANDS: Array<[declaration: string, description: string]> = [
 
 export function applyPrismKoishiPlugin(ctx: KoishiLikeContext, config: PrismKoishiPluginConfig): void {
   const service = new PrismKoishiService(ctx, config);
-  const quoted = (context: KoishiActionContext, message: string) =>
-    context.session?.messageId ? `${h("quote", { id: context.session.messageId })}${message}` : message;
+  const quoted = (context: KoishiActionContext, message: string) => {
+    if (!message) return "";
+    return context.session?.messageId ? `${h("quote", { id: context.session.messageId })}${message}` : message;
+  };
 
   for (const [declaration, description] of COMMANDS) {
     const [name, ...params] = declaration.split(" ");
@@ -212,7 +215,7 @@ export type SayFrame = { type: "say"; message: BotMessage; replyTo?: string; to?
 type ChatIdentity = { provider: string; subject: string; name?: string };
 
 /** A player's command as the platform runs it. */
-type CommandFrame = { name: string; args: string[]; from: ChatIdentity; target?: ChatIdentity; channel: string };
+type CommandFrame = { name: string; args: string[]; from: ChatIdentity; target?: ChatIdentity; channel: string; sentAt?: number };
 
 type SocketReply = { status: number; body: any; serverMs?: number | null };
 
@@ -430,6 +433,11 @@ export class PrismSocket {
       if (!onSay) return;
       if (say.done) this.listening.delete(say.replyTo);
       onSay(say);
+    } else if (frame?.type === "command.done" && typeof frame.replyTo === "string") {
+      const onSay = this.listening.get(frame.replyTo);
+      if (!onSay) return;
+      this.listening.delete(frame.replyTo);
+      onSay({ type: "say", message: [], replyTo: frame.replyTo, done: true });
     } else if (frame?.type === "response" && typeof frame.id === "string") {
       const waiter = this.pending.get(frame.id);
       if (!waiter) return;
@@ -658,6 +666,10 @@ class PrismKoishiService {
     while (args.length && !args.at(-1)) args.pop();
     const session = context.session;
     const channel = session.isDirect || !session.channelId ? `private:${from.subject}` : `${from.provider}:${session.channelId}`;
+    const sentAt =
+      typeof session.timestamp === "number" && Number.isFinite(session.timestamp) && session.timestamp > 0
+        ? Math.trunc(session.timestamp)
+        : undefined;
     return new Promise<string>((resolve) => {
       let answered = false;
       let saying: Promise<void> = Promise.resolve();
@@ -668,12 +680,24 @@ class PrismKoishiService {
         resolve(text);
       };
       const timer = setTimeout(() => answer(TIMED_OUT), REQUEST_TIMEOUT_MS);
-      const sent = this.socket.command({ name, args, from, ...(target ? { target } : {}), channel }, (say) => {
+      const sent = this.socket.command({
+        name,
+        args,
+        from,
+        ...(target ? { target } : {}),
+        channel,
+        ...(sentAt !== undefined ? { sentAt } : {}),
+      }, (say) => {
         if (!say) return answer(UNREACHABLE);
         saying = saying.then(async () => {
           const text = await this.render(say.message, from.provider);
+          if (!text) {
+            if (say.done && !answered) answer("");
+            return;
+          }
           if (!answered && (!say.to || say.to === channel)) return answer(text);
           await this.deliver(say.to ?? channel, text, context);
+          if (say.done && !answered) answer("");
         }).catch((error) => this.logger?.warn("PRiSM reply failed", error));
       });
       if (!sent) answer(UNREACHABLE);
