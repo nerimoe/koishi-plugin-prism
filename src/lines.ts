@@ -158,9 +158,11 @@ class Failure extends Error {
   constructor(message: string, readonly slow: boolean, readonly step = 0, readonly frame?: Frame) { super(message); }
 }
 
-type Health = { line: string; connected: boolean; error: string | null };
+/** How one line is doing, as a heartbeat says it. */
+type Health = { term: number; connection: string; connected: boolean; error: string | null };
 type Logger = { warn(...args: unknown[]): void };
-type Sender = (frame: Json) => void;
+/** Sends a notification in the node protocol. */
+type Sender = (method: string, params: Json) => void;
 
 /** What was heard on one line and not sent yet. Sent together, at least `gather` apart. */
 export class Outbox {
@@ -193,7 +195,7 @@ export class Outbox {
     this.dropped = 0;
     this.timer = setTimeout(() => this.flush(), this.gatherMs);
     // `now` lets the platform put the times right when this clock is wrong.
-    this.send({ type: "line", method: "line.heard", params: { term: this.term, line: this.line, now: Date.now(), events, dropped } });
+    this.send("line.heard", { term: this.term, line: this.line, now: Date.now(), events, dropped });
   }
 }
 
@@ -217,7 +219,7 @@ export class LineKeeper {
     for (const { id, recipe } of lines) {
       const outbox = new Outbox(term, id, recipe.gatherMs ?? 1000, this.send);
       // Down until its opening is done: a beat before that must not claim otherwise.
-      const state: Health = { line: id, connected: false, error: "not connected yet" };
+      const state: Health = { term, connection: id, connected: false, error: "not connected yet" };
       outboxes.push(outbox);
       health.push(state);
       this.run(id, recipe, outbox, state, abort.signal).catch((error) => {
@@ -226,9 +228,7 @@ export class LineKeeper {
         this.logger?.warn(`PRiSM line ${id} failed`, error);
       });
     }
-    const beat = setInterval(() => {
-      for (const { line, connected, error } of health) this.send({ type: "ha", method: "ha.status", params: { term, connection: line, connected, error } });
-    }, this.timing.heartbeatMs);
+    const beat = setInterval(() => this.send("node.heartbeat", { ha: health }), this.timing.heartbeatMs);
     this.stopCurrent = () => {
       clearInterval(beat);
       abort.abort();

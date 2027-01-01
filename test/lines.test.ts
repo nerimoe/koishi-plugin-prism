@@ -19,10 +19,10 @@ afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
 function keeping() {
   const frames: any[] = [];
-  const keeper = new LineKeeper(real, (frame) => frames.push(frame), undefined, fast);
+  const keeper = new LineKeeper(real, (method, params) => frames.push(structuredClone({ method, params })), undefined, fast);
   cleanups.push(() => keeper.stop());
-  const events = () => frames.filter((frame) => frame.type === "line").flatMap((frame) => frame.params.events);
-  const beats = () => frames.filter((frame) => frame.type === "ha").map((frame) => frame.params);
+  const events = () => frames.filter((frame) => frame.method === "line.heard").flatMap((frame) => frame.params.events);
+  const beats = () => frames.filter((frame) => frame.method === "node.heartbeat").flatMap((frame) => frame.params.ha);
   return { keeper, frames, events, beats, keep: (recipe: any, term = 4) => keeper.keep(parseKeepLines({ term, lines: [{ id: "l", recipe }] })!) };
 }
 
@@ -76,7 +76,7 @@ describe("the parts of a recipe", () => {
 
   it("keeps the newest when too much waits, and says how many went", async () => {
     const sent: any[] = [];
-    const outbox = new Outbox(1, "l", 10, (frame) => sent.push(frame));
+    const outbox = new Outbox(1, "l", 10, (method, params) => sent.push({ method, params }));
     cleanups.push(() => outbox.stop());
     outbox.push({ type: "open", at: 0 });
     outbox.push({ type: "open", at: 1 });
