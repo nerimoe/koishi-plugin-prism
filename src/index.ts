@@ -1,9 +1,9 @@
-import { HaWatcher, parseWatch, type HaWatch } from "./ha-watch.js";
+import { LineKeeper, parseKeepLines, type KeepLines } from "./lines.js";
 import { h, Schema } from "koishi";
 import packageMetadata from "../package.json";
 
-export { HaWatcher } from "./ha-watch.js";
-export type { HaWatch } from "./ha-watch.js";
+export { LineKeeper } from "./lines.js";
+export type { KeepLines } from "./lines.js";
 
 export const name = "prism";
 export const version = packageMetadata.version;
@@ -48,8 +48,8 @@ export type PrismKoishiPluginConfig = {
   socket?: SocketFactory;
   /** Plain HTTP POST, used only by `api测速`; defaults to Koishi's `ctx.http`. Mainly for tests. */
   httpPost?: HttpPost;
-  /** Opens connections to Home Assistant; defaults to Koishi's `ctx.http.ws`. Mainly for tests. */
-  haSocket?: SocketFactory;
+  /** Opens the WebSockets of the lines the platform has this bot keep; defaults to Koishi's `ctx.http.ws`. Mainly for tests. */
+  lineSocket?: SocketFactory;
   /**
    * Read the members of every group the bots are in and tell the platform what
    * each is called, so a shop's players get their chat names even when they
@@ -253,13 +253,13 @@ export class PrismSocket {
     private readonly onNews: (say: SayFrame) => boolean | Promise<boolean>,
     private readonly logger?: { warn(...args: unknown[]): void },
     /**
-     * `onWatch`: the platform asked this bot to watch Home Assistant, or with null to stop.
-     * `onClose`: the connection is gone, and with it the platform's idea of what this bot watches.
+     * `onLines`: the platform asked this bot to keep these lines and no others, or with null none.
+     * `onClose`: the connection is gone, and with it the platform's idea of what this bot keeps.
      */
-    private readonly hooks?: { onWatch(watch: HaWatch | null): void; onClose(): void },
+    private readonly hooks?: { onLines(lines: KeepLines | null): void; onClose(): void },
   ) {}
 
-  /** Send a frame if the connection is up; a report made while it is down is dropped, as the platform has forgotten the watch by then. */
+  /** Send a frame if the connection is up; a report made while it is down is dropped, as the platform has forgotten the assignment by then. */
   send(frame: Record<string, unknown>): void {
     const socket = this.socket;
     if (!socket || socket.readyState !== SOCKET_OPEN) return;
@@ -313,7 +313,7 @@ export class PrismSocket {
       this.stopSchedules();
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.failPending();
-      // The platform forgets what this bot watches with the connection; it is asked again after hello.
+      // The platform forgets what this bot keeps with the connection; it is asked again after hello.
       this.hooks?.onClose();
       this.reconnectLater();
     });
@@ -447,13 +447,13 @@ export class PrismSocket {
     } else if (frame?.type === "config.changed") {
       // The bot's settings changed: hello again, so the platform rereads what this bot announces.
       this.greet();
-    } else if (frame?.type === "ha.watch" || frame?.type === "ha.unwatch") {
-      // A watch that cannot be read is as good as none: the platform has nothing for this bot to watch.
-      const watch = frame.type === "ha.watch" ? parseWatch(frame.watch) : null;
+    } else if (frame?.type === "line.keep" || frame?.type === "line.drop") {
+      // An assignment that cannot be read is as good as none.
+      const lines = frame.type === "line.keep" ? parseKeepLines(frame.assignment) : null;
       try {
-        this.hooks?.onWatch(watch);
+        this.hooks?.onLines(lines);
       } catch (error) {
-        this.logger?.warn("PRiSM Home Assistant watch failed", error);
+        this.logger?.warn("PRiSM lines failed", error);
       }
     }
   }
@@ -554,7 +554,7 @@ export function platformSocketUrl(baseUrl: string): string {
 class PrismKoishiService {
   private readonly logger?: { warn(...args: unknown[]): void };
   private readonly socket: PrismSocket;
-  private readonly watcher: HaWatcher | null = null;
+  private readonly keeper: LineKeeper | null = null;
   private readonly post: HttpPost;
   /** The shop's code, for the HTTP speed test; read from the platform when first needed. */
   private shopCode: string | null;
@@ -572,16 +572,16 @@ class PrismKoishiService {
       if (!http?.ws) throw new Error("Koishi http service with WebSocket support is required.");
       return http.ws(url, { headers });
     });
-    // Home Assistant is reached the way the platform is, unless a test stands in for the platform and
-    // says nothing about Home Assistant: then there is no watching to offer.
-    const haOpen: SocketFactory | null = options.haSocket ?? (options.socket ? null : open);
-    if (haOpen) this.watcher = new HaWatcher(haOpen, (frame) => this.socket.send(frame), this.logger);
+    // A line is opened the way the platform is reached, unless a test stands in for the platform and
+    // says nothing about lines: then there is no keeping them to offer.
+    const openLine: SocketFactory | null = options.lineSocket ?? (options.socket ? null : open);
+    if (openLine) this.keeper = new LineKeeper(openLine, (frame) => this.socket.send(frame), this.logger);
     this.socket = new PrismSocket(
       open,
       platformSocketUrl(options.baseUrl),
       options.integrationToken,
-      // Saying it can watch is what makes the platform consider this bot; the platform decides.
-      () => (this.watcher ? { ha: true } : {}),
+      // Saying it can keep lines is what makes the platform consider this bot; the platform decides.
+      () => (this.keeper ? { lines: true } : {}),
       (say) => {
         const delivery = this.announcing.then(() => this.announce(say)).catch(error => {
           this.logger?.warn("PRiSM announcement failed", error);
@@ -591,8 +591,8 @@ class PrismKoishiService {
         return delivery;
       },
       this.logger,
-      this.watcher
-        ? { onWatch: (watch) => (watch ? this.watcher!.watch(watch) : this.watcher!.stop()), onClose: () => this.watcher!.stop() }
+      this.keeper
+        ? { onLines: (lines) => (lines ? this.keeper!.keep(lines) : this.keeper!.stop()), onClose: () => this.keeper!.stop() }
         : undefined,
     );
     this.post = options.httpPost ?? (async (url, headers, body) => {
@@ -609,7 +609,7 @@ class PrismKoishiService {
 
   dispose(): void {
     if (this.nameTimer) clearTimeout(this.nameTimer);
-    this.watcher?.stop();
+    this.keeper?.stop();
     this.socket.stop();
   }
 

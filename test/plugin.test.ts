@@ -317,18 +317,18 @@ describe("the bot's own commands", () => {
   });
 });
 
-function fakeHomeAssistant() {
+function fakeService() {
   const opened: Array<{ url: string; headers: Record<string, string> }> = [];
-  const sockets: Array<{ sent: any[]; closed: boolean; emit(type: string, event: unknown): void }> = [];
+  const sockets: Array<{ sent: string[]; closed: boolean; emit(type: string, event: unknown): void }> = [];
   const factory = (url: string, headers: Record<string, string>) => {
     opened.push({ url, headers });
     const listeners: Record<string, Array<(event: any) => void>> = {};
     const socket = {
       readyState: 0,
-      sent: [] as any[],
+      sent: [] as string[],
       closed: false,
       addEventListener(type: string, listener: (event: any) => void) { (listeners[type] ??= []).push(listener); },
-      send(data: string) { socket.sent.push(JSON.parse(data)); },
+      send(data: string) { socket.sent.push(data); },
       close() { socket.closed = true; socket.readyState = 3; },
       emit(type: string, event: unknown) { for (const listener of listeners[type] ?? []) listener(event); },
     };
@@ -336,69 +336,38 @@ function fakeHomeAssistant() {
     queueMicrotask(() => { socket.readyState = 1; socket.emit("open", {}); });
     return socket;
   };
-  const say = (index: number, message: unknown) => sockets[index]!.emit("message", { data: JSON.stringify(message) });
-  return { factory, opened, sockets, say };
+  return { factory, opened, sockets };
 }
-const watch = { term: 5, connections: [{ id: "ha_1", urls: ["http://ha.local:8123"], token: "reader", entities: ["switch.a"] }] };
+const assignment = { term: 5, lines: [{ id: "ha_1", recipe: { transport: { kind: "websocket", urls: ["ws://ha.local:8123/api/websocket"] }, opening: [{ await: { includes: "ready" }, send: "in" }] } }] };
 
-describe("watching Home Assistant for the shop", () => {
-  it("says it can, so the platform may ask; the platform decides", async () => {
-    const home = fakeHomeAssistant();
-    const { platform } = await connectedBot({}, { haSocket: home.factory });
-    expect(platform.hellos()).toEqual([{ type: "hello", commands: 1, schedules: true, ha: true }]);
-    platform.push({ type: "ha.watch", watch });
-    expect(home.opened).toHaveLength(1);
-  });
-
-  it("lets the platform take the watch away and hand it back", async () => {
-    const home = fakeHomeAssistant();
-    const { platform } = await connectedBot({}, { haSocket: home.factory });
-    platform.push({ type: "ha.watch", watch });
-    expect(home.sockets).toHaveLength(1);
-    platform.push({ type: "ha.unwatch" });
+describe("keeping the shop's lines", () => {
+  it("says it can, follows the recipe it is given, and hands on what it hears", async () => {
+    const service = fakeService();
+    const { platform } = await connectedBot({}, { lineSocket: service.factory });
+    expect(platform.hellos()).toEqual([{ type: "hello", commands: 1, schedules: true, lines: true }]);
+    platform.push({ type: "line.keep", assignment });
+    // Never with the bot's own token.
+    expect(service.opened).toEqual([{ url: "ws://ha.local:8123/api/websocket", headers: {} }]);
     await platform.connected();
-    platform.push({ type: "ha.watch", watch });
-    expect(home.opened).toHaveLength(2);
-  });
-
-  it("subscribes when the platform asks and reports what it sees to the platform", async () => {
-    const home = fakeHomeAssistant();
-    const { platform } = await connectedBot({}, { haSocket: home.factory });
-    platform.push({ type: "ha.watch", watch });
-    // Home Assistant is reached by the address given, and signed into with the token given, not the bot's own.
-    expect(home.opened).toEqual([{ url: "ws://ha.local:8123/api/websocket", headers: {} }]);
+    service.sockets[0]!.emit("message", { data: "ready" });
     await platform.connected();
-    home.say(0, { type: "auth_required" });
-    expect(home.sockets[0]!.sent[0]).toEqual({ type: "auth", access_token: "reader" });
-    home.say(0, { type: "auth_ok" });
-    expect(home.sockets[0]!.sent[1]).toEqual({ id: 1, type: "subscribe_entities", entity_ids: ["switch.a"] });
-    home.say(0, { id: 1, type: "event", event: { a: { "switch.a": { s: "on", a: {}, lc: 10, lu: 10 } } } });
-    expect(platform.frames.filter((frame) => frame.type === "ha")).toEqual([
-      { type: "ha", method: "ha.status", params: { term: 5, connection: "ha_1", connected: true, error: null } },
-      { type: "ha", method: "ha.states", params: { term: 5, connection: "ha_1", full: true, states: [{ entity_id: "switch.a", state: "on", last_changed: 10, last_updated: 10, attributes: {} }] } },
+    expect(service.sockets[0]!.sent).toEqual(["in"]);
+    expect(platform.frames.filter((frame) => frame.type === "line")).toMatchObject([
+      { method: "line.heard", params: { term: 5, line: "ha_1", dropped: 0, events: [{ type: "open" }] } },
     ]);
   });
 
-  it("lets go of Home Assistant when the platform says so, or an unreadable watch arrives", async () => {
-    const home = fakeHomeAssistant();
-    const { platform } = await connectedBot({}, { haSocket: home.factory });
-    platform.push({ type: "ha.watch", watch });
-    await platform.connected();
-    platform.push({ type: "ha.unwatch" });
-    expect(home.sockets[0]!.closed).toBe(true);
-    platform.push({ type: "ha.watch", watch });
-    expect(home.sockets).toHaveLength(2);
-    // The platform has nothing for it now: a watch it cannot read means stop.
-    platform.push({ type: "ha.watch", watch: { term: "x" } });
-    expect(home.sockets[1]!.closed).toBe(true);
-  });
-
-  it("lets go of Home Assistant when the platform connection drops, as the platform forgets the watch", async () => {
-    const home = fakeHomeAssistant();
-    const { platform } = await connectedBot({}, { haSocket: home.factory });
-    platform.push({ type: "ha.watch", watch });
-    await platform.connected();
-    platform.drop();
-    expect(home.sockets[0]!.closed).toBe(true);
+  it("lets go when the platform says so, when it cannot read the assignment, and when the platform is gone", async () => {
+    const service = fakeService();
+    const { platform } = await connectedBot({}, { lineSocket: service.factory });
+    const ends = [() => platform.push({ type: "line.drop" }), () => platform.push({ type: "line.keep", assignment: { term: "x" } }), () => platform.drop()];
+    for (const [index, end] of ends.entries()) {
+      platform.push({ type: "line.keep", assignment });
+      await platform.connected();
+      expect(service.sockets).toHaveLength(index + 1);
+      expect(service.sockets[index]!.closed).toBe(false);
+      end();
+      expect(service.sockets[index]!.closed).toBe(true);
+    }
   });
 });
