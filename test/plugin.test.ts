@@ -38,7 +38,7 @@ function fakePlatform(options: { commands?: (frame: any) => Say[] | null; reques
   const frames: any[] = [];
   let listeners: Record<string, Array<(event: any) => void>> = {};
   const emit = (type: string, event: any) => { for (const listener of listeners[type] ?? []) listener(event); };
-  const push = (frame: unknown) => emit("message", { data: JSON.stringify(frame) });
+  const push = (frame: object) => emit("message", { data: JSON.stringify({ jsonrpc: "2.0", ...frame }) });
   const socket = {
     readyState: 0,
     addEventListener(type: string, listener: (event: any) => void) { (listeners[type] ??= []).push(listener); },
@@ -49,18 +49,17 @@ function fakePlatform(options: { commands?: (frame: any) => Say[] | null; reques
       }
       const frame = JSON.parse(data);
       frames.push(frame);
-      if (frame.type === "command") {
-        const says = options.commands?.(frame);
+      if (frame.method === "chat.command") {
+        const says = options.commands?.(frame.params);
         if (says) {
           queueMicrotask(() => {
-            if (!says.length) push({ type: "command.done", replyTo: frame.id });
-            else says.forEach((said, index) =>
-              push({ type: "say", replyTo: frame.id, ...said, ...(index === says.length - 1 ? { done: true } : {}) }));
+            for (const said of says) push({ method: "chat.say", params: { replyTo: frame.id, ...said } });
+            push({ id: frame.id, result: {} });
           });
         }
-      } else if (frame.type === "request") {
-        const reply = options.requests?.(frame);
-        if (reply) queueMicrotask(() => push({ type: "response", id: frame.id, ...reply }));
+      } else if (frame.method === "api.request") {
+        const reply = options.requests?.(frame.params);
+        if (reply) queueMicrotask(() => push({ id: frame.id, result: reply }));
       }
     },
     close() { socket.readyState = 3; emit("close", {}); },
@@ -76,9 +75,10 @@ function fakePlatform(options: { commands?: (frame: any) => Say[] | null; reques
     factory,
     opened,
     frames,
-    commands: () => frames.filter((frame) => frame.type === "command"),
-    requests: () => frames.filter((frame) => frame.type === "request"),
-    hellos: () => frames.filter((frame) => frame.type === "hello"),
+    sent: (method: string) => frames.filter((frame) => frame.method === method).map((frame) => frame.params),
+    commands: () => frames.filter((frame) => frame.method === "chat.command").map((frame) => frame.params),
+    requests: () => frames.filter((frame) => frame.method === "api.request").map((frame) => frame.params),
+    hellos: () => frames.filter((frame) => frame.method === "node.hello"),
     push,
     drop() { socket.close(); },
     connected: () => new Promise((resolve) => setTimeout(resolve, 0)),
@@ -119,10 +119,10 @@ describe("forwarding commands to the platform", () => {
 
   it("says hello as a bot that sends commands, over one authenticated connection", async () => {
     const { platform } = await connectedBot({});
-    expect(platform.opened).toEqual([{ url: "wss://prism.test/integration/ws", headers: { Authorization: "Bearer test-token" } }]);
-    expect(platform.hellos()).toEqual([{ type: "hello", commands: 1, schedules: true }]);
+    expect(platform.opened).toEqual([{ url: "wss://prism.test/integration/ws", headers: { Authorization: "Bearer test-token", "X-PRiSM-Node-Protocol": "1" } }]);
+    expect(platform.hellos()).toEqual([{ jsonrpc: "2.0", method: "node.hello", params: { version, model: "koishi", features: ["chat.command"] } }]);
     // The shop changed the bot's settings: hello again, so the platform rereads them.
-    platform.push({ type: "config.changed" });
+    platform.push({ method: "node.configChanged", params: {} });
     expect(platform.hellos()).toHaveLength(2);
   });
 
@@ -133,7 +133,7 @@ describe("forwarding commands to the platform", () => {
     expect(answer).toBe('<quote id="m1"/>coin mai,2');
     const [frame] = platform.commands();
     expect(frame).toEqual({
-      type: "command", id: frame.id, name: "coin", args: ["mai", "2"],
+      name: "coin", args: ["mai", "2"],
       from: { provider: "onebot", subject: "1", name: "群名片" }, channel: "onebot:42",
     });
   });
@@ -186,9 +186,9 @@ describe("forwarding commands to the platform", () => {
     };
     const { platform } = await connectedBot({}, { nameSyncFirstMs: 0 }, { bots: [bot] });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    const names = platform.frames.filter((frame) => frame.type === "names");
+    const names = platform.sent("chat.names");
     // Their nickname, not a group card; each person once; nobody without a name.
-    expect(names).toEqual([{ type: "names", names: [
+    expect(names).toEqual([{ names: [
       { provider: "onebot", subject: "1", name: "一号" },
       { provider: "onebot", subject: "2", name: "二号" },
     ] }]);
@@ -237,14 +237,13 @@ describe("forwarding commands to the platform", () => {
     expect(platform.commands()).toEqual([]);
   });
 
-  it("forwards session.timestamp as sentAt and stays silent on command.done without quoting", async () => {
+  it("forwards session.timestamp as sentAt and stays silent, without quoting, when a command is answered with nothing to say", async () => {
     const { platform, run } = await connectedBot({ commands: () => [] });
     const reply = await run("wallet [target:user]", {
       session: { userId: "1", channelId: "42", messageId: "m-99", timestamp: 1733320000000 },
     });
     expect(reply).toBe("");
     expect(platform.commands()[0]).toMatchObject({
-      type: "command",
       name: "wallet",
       channel: "onebot:42",
       sentAt: 1733320000000,
@@ -261,8 +260,8 @@ describe("the shop's news", () => {
       onlineBot((target, content) => broadcasts.push([[target], content])),
     );
     const alice = { playerId: "p1", displayName: "Alice", identities: [{ provider: "onebot", subject: "7" }] };
-    platform.push({ type: "say", to: "onebot:42", message: [{ text: "🎮 " }, { player: alice }, { text: " 在 舞萌 上机" }] });
-    platform.push({ type: "say", to: "onebot:42", message: [{ text: "店里没人，1 分钟后全部关机" }] });
+    platform.push({ method: "chat.say", params: { to: "onebot:42", message: [{ text: "🎮 " }, { player: alice }, { text: " 在 舞萌 上机" }] } });
+    platform.push({ method: "chat.say", params: { to: "onebot:42", message: [{ text: "店里没人，1 分钟后全部关机" }] } });
     await tick();
     await tick();
     expect(broadcasts).toEqual([[["onebot:42"], "🎮 Player 7 在 舞萌 上机"], [["onebot:42"], "店里没人，1 分钟后全部关机"]]);
@@ -344,15 +343,15 @@ describe("keeping the shop's lines", () => {
   it("says it can, follows the recipe it is given, and hands on what it hears", async () => {
     const service = fakeService();
     const { platform } = await connectedBot({}, { lineSocket: service.factory });
-    expect(platform.hellos()).toEqual([{ type: "hello", commands: 1, schedules: true, lines: true }]);
-    platform.push({ type: "line.keep", assignment });
+    expect(platform.hellos()).toMatchObject([{ params: { features: ["chat.command", "line.keep"] } }]);
+    platform.push({ method: "line.keep", params: assignment });
     // Never with the bot's own token.
     expect(service.opened).toEqual([{ url: "ws://ha.local:8123/api/websocket", headers: {} }]);
     await platform.connected();
     service.sockets[0]!.emit("message", { data: "ready" });
     await platform.connected();
     expect(service.sockets[0]!.sent).toEqual(["in"]);
-    expect(platform.frames.filter((frame) => frame.type === "line")).toMatchObject([
+    expect(platform.frames.filter((frame) => frame.method === "line.heard")).toMatchObject([
       { method: "line.heard", params: { term: 5, line: "ha_1", dropped: 0, events: [{ type: "open" }] } },
     ]);
   });
@@ -360,9 +359,9 @@ describe("keeping the shop's lines", () => {
   it("lets go when the platform says so, when it cannot read the assignment, and when the platform is gone", async () => {
     const service = fakeService();
     const { platform } = await connectedBot({}, { lineSocket: service.factory });
-    const ends = [() => platform.push({ type: "line.drop" }), () => platform.push({ type: "line.keep", assignment: { term: "x" } }), () => platform.drop()];
+    const ends = [() => platform.push({ method: "line.drop", params: {} }), () => platform.push({ method: "line.keep", params: { term: "x" } }), () => platform.drop()];
     for (const [index, end] of ends.entries()) {
-      platform.push({ type: "line.keep", assignment });
+      platform.push({ method: "line.keep", params: assignment });
       await platform.connected();
       expect(service.sockets).toHaveLength(index + 1);
       expect(service.sockets[index]!.closed).toBe(false);

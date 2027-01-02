@@ -10,13 +10,14 @@ it("uses shop time and deduplicates a rule after configuration refresh", () => {
   }) as typeof setTimeout);
   const clear = spyOn(globalThis, "clearTimeout").mockImplementation(() => {});
   const news: unknown[] = [];
-  const socket = new PrismSocket(() => { throw new Error("unused"); }, "", "", () => ({}), say => { news.push(say); return true; });
-  const frame = JSON.stringify({ type: "schedules", timeZone: "Asia/Tokyo", rules: [
+  const socket = new PrismSocket(() => { throw new Error("unused"); }, "", "", () => [], say => { news.push(say); return true; });
+  const setConfig = (rules: unknown[]) => JSON.stringify({ jsonrpc: "2.0", method: "node.setConfig", params: { schedules: { timeZone: "Asia/Tokyo", rules } } });
+  const frame = setConfig([
     { id: "daily", time: "18:00", additionalTimes: ["19:00"], text: "hello", to: ["onebot:1"] },
     { id: "weekly", time: "18:00", text: "Thursday", weekdays: [4], to: ["onebot:1"] },
     { id: "other", time: "18:00", text: "Friday", weekdays: [5], to: ["onebot:1"] },
     { id: "once", time: "18:00", text: "once", date: "2026-11-26", to: ["onebot:1"] },
-  ] });
+  ]);
   try {
     (socket as any).receive(frame);
     tick!();
@@ -30,7 +31,7 @@ it("uses shop time and deduplicates a rule after configuration refresh", () => {
     clock.mockReturnValue(Date.parse("2026-11-27T09:00:00Z"));
     tick!();
     expect(news).toHaveLength(6);
-    (socket as any).receive(JSON.stringify({ type: "schedules", timeZone: "Asia/Tokyo", rules: [] }));
+    (socket as any).receive(setConfig([]));
     expect(clear).toHaveBeenCalled();
   } finally {
     socket.stop();
@@ -43,7 +44,7 @@ it("uses shop time and deduplicates a rule after configuration refresh", () => {
 it("retries only failed recipients after one minute and finishes after the second attempt", async () => {
   const attempts: string[] = [];
   const retries: Array<() => void> = [];
-  const socket = new PrismSocket(() => { throw new Error("unused"); }, "", "", () => ({}), say => {
+  const socket = new PrismSocket(() => { throw new Error("unused"); }, "", "", () => [], say => {
     attempts.push(say.to!);
     return say.to === "ok" || (say.to === "recover" && attempts.filter(to => to === "recover").length === 2);
   });

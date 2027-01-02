@@ -209,8 +209,8 @@ const NAMES_PER_REPORT = 200;
  */
 type BotMessage = Array<{ text?: string; player?: MessagePlayer; image?: string }>;
 
-/** `say`: something to say, the answer to a command (`replyTo`) or the shop's news. */
-export type SayFrame = { type: "say"; message: BotMessage; replyTo?: string; to?: string; done?: boolean };
+/** Something to say: the answer to a command (`replyTo`) or the shop's news. `done`: nothing more comes for the command. */
+export type SayFrame = { message: BotMessage; replyTo?: string; to?: string; done?: boolean };
 
 type ChatIdentity = { provider: string; subject: string; name?: string };
 
@@ -219,14 +219,20 @@ type CommandFrame = { name: string; args: string[]; from: ChatIdentity; target?:
 
 type SocketReply = { status: number; body: any; serverMs?: number | null };
 
-/**
- * The one connection to PRiSM. Commands go out as `command` frames and the
- * platform answers with `say` frames naming them; the shop's news comes as
- * `say` frames naming none. While it is down a command fails at once:
- * queueing a checkout or a top-up to run later would make players repeat it.
- */
 type Schedule = { id: string; text: string; time: string; additionalTimes?: string[]; to: string[]; date?: string; weekdays?: number[] };
 
+/** Said when connecting: everything on the connection is PRiSM's node protocol (JSON-RPC 2.0), as its machines speak it. */
+const PROTOCOL_HEADER = { "X-PRiSM-Node-Protocol": "1" };
+/** How long a platform gets to answer hello before the log says it is probably too old. */
+const HELLO_ANSWER_MS = 15_000;
+
+/**
+ * The one connection to PRiSM. A command goes out as a `chat.command` request;
+ * the platform says things for it in `chat.say` notifications that name it, and
+ * answers the request once there is no more. The shop's news comes as
+ * `chat.say` naming none. While it is down a command fails at once: queueing a
+ * checkout or a top-up to run later would make players repeat it.
+ */
 export class PrismSocket {
   private socket: SocketLike | null = null;
   private readonly pending = new Map<string, { resolve(value: SocketReply): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
@@ -236,6 +242,7 @@ export class PrismSocket {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private lastHeard = 0;
+  private helloTimer?: ReturnType<typeof setTimeout>;
   private scheduleTimer?: ReturnType<typeof setTimeout>;
   private readonly pendingDeliveries = new Map<string, { date: string; timer?: ReturnType<typeof setTimeout> }>();
   private readonly sentDate = new Map<string, string>();
@@ -247,8 +254,8 @@ export class PrismSocket {
     private readonly open: SocketFactory,
     private readonly url: string,
     private readonly token: string,
-    /** What to say in hello besides that this bot sends commands. */
-    private readonly hello: () => Record<string, unknown>,
+    /** What this bot can do besides sending commands. */
+    private readonly features: () => string[],
     /** The shop's news: something to say that answers no command. */
     private readonly onNews: (say: SayFrame) => boolean | Promise<boolean>,
     private readonly logger?: { warn(...args: unknown[]): void },
@@ -259,12 +266,12 @@ export class PrismSocket {
     private readonly hooks?: { onLines(lines: KeepLines | null): void; onClose(): void },
   ) {}
 
-  /** Send a frame if the connection is up; a report made while it is down is dropped, as the platform has forgotten the assignment by then. */
-  send(frame: Record<string, unknown>): void {
+  /** Send a notification if the connection is up; a report made while it is down is dropped, as the platform has forgotten the assignment by then. */
+  send(method: string, params: Record<string, unknown>): void {
     const socket = this.socket;
     if (!socket || socket.readyState !== SOCKET_OPEN) return;
     try {
-      socket.send(JSON.stringify(frame));
+      socket.send(rpc({ method, params }));
     } catch {
       // The connection went between the check and the send.
     }
@@ -278,6 +285,7 @@ export class PrismSocket {
   stop(): void {
     this.stopped = true;
     this.stopSchedules();
+    clearTimeout(this.helloTimer);
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.socket?.close(1000, "dispose");
@@ -288,7 +296,7 @@ export class PrismSocket {
   private connect(): void {
     let socket: SocketLike;
     try {
-      socket = this.open(this.url, { Authorization: `Bearer ${this.token}` });
+      socket = this.open(this.url, { Authorization: `Bearer ${this.token}`, ...PROTOCOL_HEADER });
     } catch (error) {
       this.logger?.warn("PRiSM connection failed", error);
       this.reconnectLater();
@@ -311,6 +319,7 @@ export class PrismSocket {
       if (this.socket !== socket) return;
       this.socket = null;
       this.stopSchedules();
+      clearTimeout(this.helloTimer);
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.failPending();
       // The platform forgets what this bot keeps with the connection; it is asked again after hello.
@@ -323,7 +332,9 @@ export class PrismSocket {
   /** Hello: on connecting, and again when the platform says the bot's settings changed, so it rereads them. */
   private greet(): void {
     clearTimeout(this.scheduleTimer);
-    this.send({ type: "hello", commands: 1, schedules: true, ...this.hello() });
+    clearTimeout(this.helloTimer);
+    this.helloTimer = setTimeout(() => this.logger?.warn("PRiSM did not answer: this plugin needs a platform that speaks the node protocol"), HELLO_ANSWER_MS);
+    this.send("node.hello", { version, model: "koishi", features: ["chat.command", ...this.features()] });
   }
 
   private reconnectLater(): void {
@@ -361,7 +372,7 @@ export class PrismSocket {
     const attempt = async (retry: boolean) => {
       let delivered = false;
       try {
-        delivered = await this.onNews({ type: "say", to, message: [{ text: rule.text }] });
+        delivered = await this.onNews({ to, message: [{ text: rule.text }] });
       } catch (error) {
         this.logger?.warn(`PRiSM announcement to ${to} failed`, error);
       }
@@ -419,43 +430,49 @@ export class PrismSocket {
     } catch {
       return;
     }
-    if (frame?.type === "schedules" && Array.isArray(frame.rules)) {
-      this.schedule(frame.rules, frame.timeZone);
-      return;
-    }
-    if (frame?.type === "say" && Array.isArray(frame.message)) {
-      const say = frame as SayFrame;
-      if (typeof say.replyTo !== "string") {
-        this.onNews(say);
-        return;
-      }
-      const onSay = this.listening.get(say.replyTo);
-      if (!onSay) return;
-      if (say.done) this.listening.delete(say.replyTo);
-      onSay(say);
-    } else if (frame?.type === "command.done" && typeof frame.replyTo === "string") {
-      const onSay = this.listening.get(frame.replyTo);
-      if (!onSay) return;
-      this.listening.delete(frame.replyTo);
-      onSay({ type: "say", message: [], replyTo: frame.replyTo, done: true });
-    } else if (frame?.type === "response" && typeof frame.id === "string") {
-      const waiter = this.pending.get(frame.id);
-      if (!waiter) return;
-      this.pending.delete(frame.id);
-      clearTimeout(waiter.timer);
-      waiter.resolve({ status: Number(frame.status) || 500, body: frame.body, serverMs: typeof frame.serverMs === "number" ? frame.serverMs : null });
-    } else if (frame?.type === "config.changed") {
+    if (!frame || typeof frame !== "object") return;
+    if (typeof frame.method === "string") this.told(frame.method, frame.params ?? {});
+    else if (typeof frame.id === "string") this.answered(frame.id, frame.result, frame.error);
+  }
+
+  /** Something the platform says on its own. */
+  private told(method: string, params: any): void {
+    if (method === "chat.say" && Array.isArray(params.message)) {
+      const say = params as SayFrame;
+      if (typeof say.replyTo === "string") this.listening.get(say.replyTo)?.(say);
+      else this.onNews(say);
+    } else if (method === "node.setConfig") {
+      clearTimeout(this.helloTimer);
+      if (Array.isArray(params.schedules?.rules)) this.schedule(params.schedules.rules, params.schedules.timeZone);
+    } else if (method === "node.configChanged") {
       // The bot's settings changed: hello again, so the platform rereads what this bot announces.
       this.greet();
-    } else if (frame?.type === "line.keep" || frame?.type === "line.drop") {
+    } else if (method === "line.keep" || method === "line.drop") {
       // An assignment that cannot be read is as good as none.
-      const lines = frame.type === "line.keep" ? parseKeepLines(frame.assignment) : null;
+      const lines = method === "line.keep" ? parseKeepLines(params) : null;
       try {
         this.hooks?.onLines(lines);
       } catch (error) {
         this.logger?.warn("PRiSM lines failed", error);
       }
     }
+  }
+
+  /** The platform's answer to a request of this bot's. */
+  private answered(id: string, result: any, error: any): void {
+    const onSay = this.listening.get(id);
+    if (onSay) {
+      // All that was to be said for the command has been said.
+      this.listening.delete(id);
+      onSay(error ? null : { message: [], replyTo: id, done: true });
+      return;
+    }
+    const waiter = this.pending.get(id);
+    if (!waiter) return;
+    this.pending.delete(id);
+    clearTimeout(waiter.timer);
+    if (error) waiter.reject(new PrismBotClientError(String(error.message ?? "Request refused"), "REQUEST_REFUSED", 400, error));
+    else waiter.resolve({ status: Number(result?.status) || 500, body: result?.body, serverMs: typeof result?.serverMs === "number" ? result.serverMs : null });
   }
 
   private nextId(): string {
@@ -472,7 +489,7 @@ export class PrismSocket {
     const id = this.nextId();
     this.listening.set(id, onSay);
     try {
-      socket.send(JSON.stringify({ type: "command", id, ...frame }));
+      socket.send(rpc({ id, method: "chat.command", params: frame }));
     } catch {
       this.listening.delete(id);
       return false;
@@ -514,7 +531,7 @@ export class PrismSocket {
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, timer });
       try {
-        socket.send(JSON.stringify({ type: "request", id, ...frame }));
+        socket.send(rpc({ id, method: "api.request", params: frame }));
       } catch {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -523,6 +540,9 @@ export class PrismSocket {
     });
   }
 }
+
+/** One JSON-RPC 2.0 message. */
+const rpc = (message: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...message });
 
 function unreachable() {
   return new PrismBotClientError("暂时连不上服务器", "API_UNREACHABLE", 0, {});
@@ -575,13 +595,13 @@ class PrismKoishiService {
     // A line is opened the way the platform is reached, unless a test stands in for the platform and
     // says nothing about lines: then there is no keeping them to offer.
     const openLine: SocketFactory | null = options.lineSocket ?? (options.socket ? null : open);
-    if (openLine) this.keeper = new LineKeeper(openLine, (frame) => this.socket.send(frame), this.logger);
+    if (openLine) this.keeper = new LineKeeper(openLine, (method, params) => this.socket.send(method, params), this.logger);
     this.socket = new PrismSocket(
       open,
       platformSocketUrl(options.baseUrl),
       options.integrationToken,
       // Saying it can keep lines is what makes the platform consider this bot; the platform decides.
-      () => (this.keeper ? { lines: true } : {}),
+      () => (this.keeper ? ["line.keep"] : []),
       (say) => {
         const delivery = this.announcing.then(() => this.announce(say)).catch(error => {
           this.logger?.warn("PRiSM announcement failed", error);
@@ -647,7 +667,7 @@ class PrismKoishiService {
     }
     const list = [...names.values()];
     for (let start = 0; start < list.length; start += NAMES_PER_REPORT)
-      this.socket.send({ type: "names", names: list.slice(start, start + NAMES_PER_REPORT) });
+      this.socket.send("chat.names", { names: list.slice(start, start + NAMES_PER_REPORT) });
     return list.length;
   }
 
